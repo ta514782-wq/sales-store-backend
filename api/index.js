@@ -114,8 +114,9 @@ function buildForecast(hist) {
     linear: R(linear), ma3: R(ma3), low: R(Math.max(0, linear - half)), high: R(linear + half),
     r2: Math.round(r2 * 100) / 100, slope: R(b),
   };
-    }
-    const wrap = (fn) => (req, res) =>
+}
+
+const wrap = (fn) => (req, res) =>
   fn(req, res).catch((e) => {
     console.error(e);
     res.status(500).json({ error: 'Server error' });
@@ -167,6 +168,7 @@ async function store(req, res, next) {
     res.status(500).json({ error: 'Server error' });
   }
 }
+
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
 app.post('/api/login', wrap(async (req, res) => {
@@ -224,6 +226,7 @@ app.get('/api/me', auth, wrap(async (req, res) => {
   }
   res.json(out);
 }));
+
 app.get('/api/categories', auth, store, wrap(async (req, res) => {
   const { rows } = await pool.query('SELECT category_name FROM categories WHERE store_id = $1 ORDER BY 1', [req.storeId]);
   res.json(rows.map((r) => r.category_name));
@@ -247,6 +250,34 @@ app.post('/api/change-password', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+async function dashboardData(key, from, to, cat, storeId) {
+    if (key === 'sales_forecast') {
+      const { rows } = await pool.query(
+        `SELECT to_char(date_trunc('month', o.purchase_date),'YYYY-MM') AS month,
+           COALESCE(sum(o.total_price) FILTER (WHERE o.status='delivered' AND ($1::text IS NULL OR c.category_name=$1)),0) AS revenue,
+           count(DISTINCT o.sale_id) FILTER (WHERE $1::text IS NULL OR c.category_name=$1) AS orders
+         FROM orders o JOIN products p USING (product_id) JOIN categories c USING (category_id)
+         WHERE o.purchase_date IS NOT NULL AND o.store_id = $2
+         GROUP BY 1 HAVING count(DISTINCT o.sale_id) >= 30
+         ORDER BY 1 DESC LIMIT 12`,
+        [cat, storeId]
+      );
+      const hist = rows.reverse();
+      if (hist.length < 4) throw Object.assign(new Error('Not enough monthly history to forecast'), { status: 400 });
+      const f = buildForecast(hist);
+      const out = hist.map((h) => ({ month: h.month, type: 'actual', revenue: Number(h.revenue), orders: Number(h.orders), low: null, high: null }));
+      out.push({ month: f.next_month, type: 'forecast (trend)', revenue: f.linear, orders: null, low: f.low, high: f.high });
+      out.push({ month: f.next_month, type: 'forecast (3-month avg)', revenue: f.ma3, orders: null, low: null, high: null });
+      return { key, rows: out, forecast: f };
+    } else if (Q[key]) {
+      const { rows } = await pool.query(FILTER_CTE + Q[key], [from, to, cat, storeId]);
+      return { key, rows };
+    } else {
+      const { rows } = await pool.query(`SELECT * FROM ${VIEWS[key]} WHERE store_id = $1`, [storeId]);
+      return { key, rows };
+    }
+}
+
 // data for one dashboard (only if this role is allowed). Optional: ?from=&to=&category=&format=csv
 app.get('/api/dashboard/:key', auth, store, wrap(async (req, res) => {
   const key = req.params.key;
@@ -262,32 +293,9 @@ app.get('/api/dashboard/:key', auth, store, wrap(async (req, res) => {
   const cat = req.query.category ? String(req.query.category) : null;
   let payload;
   try {
-    if (key === 'sales_forecast') {
-      const { rows } = await pool.query(
-        `SELECT to_char(date_trunc('month', o.purchase_date),'YYYY-MM') AS month,
-           COALESCE(sum(o.total_price) FILTER (WHERE o.status='delivered' AND ($1::text IS NULL OR c.category_name=$1)),0) AS revenue,
-           count(DISTINCT o.sale_id) FILTER (WHERE $1::text IS NULL OR c.category_name=$1) AS orders
-         FROM orders o JOIN products p USING (product_id) JOIN categories c USING (category_id)
-         WHERE o.purchase_date IS NOT NULL AND o.store_id = $2
-         GROUP BY 1 HAVING count(DISTINCT o.sale_id) >= 30
-         ORDER BY 1 DESC LIMIT 12`,
-        [cat, req.storeId]
-      );
-      const hist = rows.reverse();
-      if (hist.length < 4) return res.status(400).json({ error: 'Not enough monthly history to forecast' });
-      const f = buildForecast(hist);
-      const out = hist.map((h) => ({ month: h.month, type: 'actual', revenue: Number(h.revenue), orders: Number(h.orders), low: null, high: null }));
-      out.push({ month: f.next_month, type: 'forecast (trend)', revenue: f.linear, orders: null, low: f.low, high: f.high });
-      out.push({ month: f.next_month, type: 'forecast (3-month avg)', revenue: f.ma3, orders: null, low: null, high: null });
-      payload = { key, rows: out, forecast: f };
-    } else if (Q[key]) {
-      const { rows } = await pool.query(FILTER_CTE + Q[key], [from, to, cat, req.storeId]);
-      payload = { key, rows };
-    } else {
-      const { rows } = await pool.query(`SELECT * FROM ${VIEWS[key]} WHERE store_id = $1`, [req.storeId]);
-      payload = { key, rows };
-    }
+    payload = await dashboardData(key, from, to, cat, req.storeId);
   } catch (e) {
+    if (e.status) return res.status(e.status).json({ error: e.message });
     if (String(e.code).startsWith('22')) return res.status(400).json({ error: 'Invalid date' });
     throw e;
   }
@@ -299,6 +307,138 @@ app.get('/api/dashboard/:key', auth, store, wrap(async (req, res) => {
   res.json(payload);
 }));
 
+// ---------- data assistant ----------
+// It answers business questions with the SAME fixed, role-checked queries as the dashboards.
+// It never writes or runs SQL typed by the user.
+const INTENTS = [
+  { key: 'overview', title: 'the overview', ask: 'How is the business doing?', words: ['overview', 'summary', 'how are we doing', 'how is the business', 'how is business', 'business doing', 'total order', 'total revenue', 'average order'] },
+  { key: 'top_products', title: 'top products', ask: 'What are the top selling products?', words: ['top product', 'best selling', 'most sold', 'most selling', 'top selling', 'selling most', 'popular product', 'best product'] },
+  { key: 'cancelled_products', title: 'cancelled products', ask: 'Which products are cancelled most?', words: ['cancelled product', 'canceled product', 'most cancelled', 'most canceled', 'cancelled most', 'canceled most', 'frequently cancelled'] },
+  { key: 'top_customers', title: 'top customers', ask: 'Who are the top customers?', words: ['top customer', 'best customer', 'highest spending', 'biggest customer', 'who spends', 'top spender', 'loyal customer'] },
+  { key: 'revenue_by_category', title: 'revenue by category', ask: 'Which category earns the most revenue?', words: ['revenue by category', 'category revenue', 'which category', 'best category', 'sales by category', 'income by category', 'top category'] },
+  { key: 'cancel_return_rate', title: 'the cancel and return rate', ask: 'What is the cancel and return rate?', words: ['return rate', 'cancellation rate', 'cancel rate', 'cancel and return', 'return and cancel', 'cancel return', 'returns by category'] },
+  { key: 'payment_modes', title: 'payment modes', ask: 'Which payment mode is used most?', words: ['payment mode', 'payment method', 'how do customer pay', 'most used payment', 'cash or card', 'payment'] },
+  { key: 'age_behavior', title: 'age groups', ask: 'How does age affect buying?', words: ['age group', 'age', 'by age', 'young customer', 'older customer'] },
+  { key: 'monthly_sales', title: 'monthly sales', ask: 'Show the monthly sales trend', words: ['monthly', 'month by month', 'per month', 'sales trend', 'trend', 'each month', 'by month'] },
+  { key: 'gender_category', title: 'gender and category', ask: 'What do men and women buy?', words: ['gender', 'men and women', 'male and female', 'women buy', 'men buy'] },
+  { key: 'peak_hours', title: 'peak hours', ask: 'What is the busiest hour?', words: ['peak hour', 'busiest hour', 'busy hour', 'busiest time', 'what time', 'time of day', 'rush hour', 'peak time'] },
+  { key: 'order_status', title: 'order status', ask: 'How many orders are pending?', words: ['order status', 'status of order', 'pending order', 'how many pending', 'delivered order', 'order by status', 'pending'] },
+  { key: 'lost_revenue', title: 'lost revenue', ask: 'How much money did we lose?', words: ['lost revenue', 'lost money', 'money lost', 'money did we lose', 'loss', 'cancelled value', 'returned value'] },
+  { key: 'inventory_status', title: 'stock levels', ask: 'Show the stock levels', words: ['stock level', 'inventory', 'stock status', 'how much stock', 'in stock'] },
+  { key: 'low_stock', title: 'low stock', ask: 'What is low on stock?', words: ['low stock', 'running out', 'reorder', 'out of stock', 'need to restock', 'almost out', 'what to order', 'low on stock'] },
+  { key: 'sales_forecast', title: 'the sales forecast', ask: 'Forecast next month sales', words: ['forecast', 'predict', 'next month', 'prediction', 'expected sales'] },
+];
+const stem = (w) => (w.length > 3 && w.endsWith('s') ? w.slice(0, -1) : w);
+const norm = (s) => ' ' + String(s).toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean).map(stem).join(' ') + ' ';
+INTENTS.forEach((it) => { it.nw = it.words.map(norm); });
+const GREET = ['hello', 'hi', 'hey', 'salam', 'assalam o alaikum', 'good morning', 'good evening'].map(norm);
+const HELPW = ['help', 'what can you do', 'what can i ask', 'what do you know', 'option', 'command'].map(norm);
+const hasAny = (t, list) => list.some((w) => t.includes(w));
+function matchIntent(t) {
+  let best = null, bestScore = 0;
+  for (const it of INTENTS) {
+    let score = 0;
+    for (const w of it.nw) if (t.includes(w)) score += w.length;
+    if (score > bestScore) { best = it; bestScore = score; }
+  }
+  return best;
+}
+const num = (v) => (v === null || v === undefined ? '-' : Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 }));
+function buildReply(key, rows, forecast) {
+  if (!rows.length) return 'I found no data for that question.';
+  const list = (title, f, max = 5) => `${title}: ` + rows.slice(0, max).map((x, i) => `${i + 1}. ${f(x)}`).join('; ') + '.';
+  switch (key) {
+    case 'overview': { const o = rows[0]; return `Overview: ${num(o.total_orders)} orders, ${num(o.delivered_orders)} delivered, revenue ${num(o.revenue)}, average order value ${num(o.avg_order_value)}, ${num(o.customers)} customers, and ${num(o.cancel_return_pct)} percent cancelled or returned.`; }
+    case 'top_products': return list('Top products by units sold', (x) => `${x.product_name} (${num(x.units_sold)} units)`);
+    case 'cancelled_products': return list('Most cancelled products', (x) => `${x.product_name} (${num(x.cancelled_orders)} cancelled)`);
+    case 'top_customers': return list('Top customers by spending', (x) => `${x.customer_name} (${num(x.total_spent)})`);
+    case 'revenue_by_category': return list('Revenue by category', (x) => `${x.category_name} (${num(x.revenue)})`, 6);
+    case 'cancel_return_rate': return list('Cancel and return rate by category', (x) => `${x.category_name} (${num(x.cancel_return_pct)} percent)`, 6);
+    case 'payment_modes': return list('Payment modes', (x) => `${x.payment_mode} (${num(x.pct)} percent)`, 6);
+    case 'age_behavior': return 'Buying by age group: ' + rows.map((x) => `${x.age_group}: ${num(x.orders)} orders, revenue ${num(x.revenue)}`).join('; ') + '.';
+    case 'monthly_sales': return 'Revenue by month: ' + rows.map((x) => `${x.month} ${num(x.revenue)}`).join('; ') + '.';
+    case 'gender_category': {
+      const g = {}, top = {};
+      rows.forEach((r) => {
+        g[r.gender] = (g[r.gender] || 0) + Number(r.orders);
+        if (!top[r.gender] || Number(r.orders) > top[r.gender].o) top[r.gender] = { c: r.category_name, o: Number(r.orders) };
+      });
+      return Object.keys(g).map((k) => `${k}: ${num(g[k])} orders, favourite category ${top[k].c}`).join('. ') + '.';
+    }
+    case 'peak_hours': return list('Busiest hours', (x) => `${String(x.hour_of_day).padStart(2, '0')}:00 (${num(x.orders)} orders)`, 3);
+    case 'order_status': return 'Orders by status: ' + rows.map((x) => `${x.status} ${num(x.orders)}`).join(', ') + '.';
+    case 'lost_revenue': {
+      const c = rows.reduce((a, r) => a + Number(r.cancelled_value || 0), 0), r2 = rows.reduce((a, r) => a + Number(r.returned_value || 0), 0);
+      return `Lost revenue: ${num(c)} from cancelled orders and ${num(r2)} from returned orders, ${num(c + r2)} in total.`;
+    }
+    case 'inventory_status': {
+      const low = rows.filter((r) => r.stock_status === 'LOW').length;
+      return `${rows.length} products are tracked and ${low} are low on stock. Lowest first: ` + rows.slice(0, 3).map((x) => `${x.product_name} (${num(x.stock_qty)})`).join(', ') + '.';
+    }
+    case 'low_stock': return list('Low on stock', (x) => `${x.product_name} (${num(x.stock_qty)} left, reorder at ${num(x.reorder_level)})`, 6);
+    case 'sales_forecast': {
+      const f = forecast;
+      return `Forecast for ${f.next_month}: about ${num(f.linear)} by trend, ${num(f.ma3)} by the 3-month average, likely range ${num(f.low)} to ${num(f.high)}. ` +
+        (f.r2 < 0.3 ? 'The trend is weak (R squared ' + f.r2 + '), so treat this as a rough guide.' : 'The trend fits the history reasonably well.');
+    }
+    default: return 'Here is what I found.';
+  }
+}
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+async function parseFilters(text, storeId) {
+  const t = text.toLowerCase();
+  const out = { from: null, to: null, cat: null, notes: [] };
+  const cats = (await pool.query('SELECT category_name FROM categories WHERE store_id = $1', [storeId])).rows.map((r) => r.category_name);
+  const found = cats.find((c) => new RegExp('\\b' + escRe(c.toLowerCase()) + '\\b').test(t));
+  if (found) { out.cat = found; out.notes.push('category ' + found); }
+  const now = new Date(Date.now() + 5 * 3600 * 1000); // Pakistan time
+  const y = now.getUTCFullYear(), m = now.getUTCMonth();
+  const ymd = (d) => d.toISOString().slice(0, 10);
+  if (/\btoday\b/.test(t)) { out.from = out.to = ymd(now); out.notes.push('today'); }
+  else if (/\bthis month\b/.test(t)) { out.from = ymd(new Date(Date.UTC(y, m, 1))); out.to = ymd(now); out.notes.push('this month'); }
+  else if (/\blast month\b/.test(t)) { out.from = ymd(new Date(Date.UTC(y, m - 1, 1))); out.to = ymd(new Date(Date.UTC(y, m, 0))); out.notes.push('last month'); }
+  else if (/\bthis year\b/.test(t)) { out.from = y + '-01-01'; out.to = ymd(now); out.notes.push('this year'); }
+  else { const ym = t.match(/\b(20\d\d)\b/); if (ym) { out.from = ym[1] + '-01-01'; out.to = ym[1] + '-12-31'; out.notes.push('year ' + ym[1]); } }
+  return out;
+}
+
+app.get('/api/assistant/suggestions', auth, store, wrap(async (req, res) => {
+  const a = await pool.query('SELECT dashboard_key FROM role_dashboards WHERE role_id = $1', [req.user.role_id]);
+  const allowed = new Set(a.rows.map((r) => r.dashboard_key));
+  res.json({ examples: INTENTS.filter((i) => allowed.has(i.key)).map((i) => i.ask) });
+}));
+
+app.post('/api/assistant', auth, store, wrap(async (req, res) => {
+  const text = cleanText(req.body && req.body.message).slice(0, 300);
+  if (!text) return res.status(400).json({ error: 'Type a question' });
+  const a = await pool.query('SELECT dashboard_key FROM role_dashboards WHERE role_id = $1', [req.user.role_id]);
+  const allowed = new Set(a.rows.map((r) => r.dashboard_key));
+  const examples = INTENTS.filter((i) => allowed.has(i.key)).map((i) => i.ask);
+  const t = norm(text.replace(/\b\d+\b/g, ' '));
+  const it = matchIntent(t);
+  if (!it) {
+    if (hasAny(t, HELPW)) return res.json({ reply: 'I answer business questions from your dashboards, only what your role may see. Try: ' + examples.slice(0, 6).join(' / '), rows: [] });
+    if (hasAny(t, GREET)) return res.json({ reply: 'Hello! Ask me about your business. For example: ' + (examples[0] || 'show the overview'), rows: [] });
+    return res.json({ reply: 'I did not understand that. Try: ' + examples.slice(0, 6).join(' / '), rows: [] });
+  }
+  if (!allowed.has(it.key))
+    return res.json({ reply: `Your role cannot see ${it.title}, so I cannot answer that. You can ask about: ` + examples.slice(0, 6).join(' / '), rows: [] });
+  const f = await parseFilters(text, req.storeId);
+  let payload;
+  try {
+    payload = await dashboardData(it.key, f.from, f.to, f.cat, req.storeId);
+  } catch (e) {
+    if (e.status) return res.json({ reply: e.message + '.', rows: [] });
+    throw e;
+  }
+  await pool.query(
+    `INSERT INTO audit_log (store_id, user_id, action, table_name, record_id, details) VALUES ($1,$2,'assistant_query','assistant',$3,$4)`,
+    [req.storeId, req.user.id, it.key, JSON.stringify({ q: text.slice(0, 100) })]
+  );
+  const note = f.notes.length ? ' (' + f.notes.join(', ') + ')' : '';
+  res.json({ intent: it.key, reply: buildReply(it.key, payload.rows, payload.forecast) + note, rows: payload.rows.slice(0, 15) });
+}));
+
 // user management (store admin: own store; platform admin: the selected store)
 app.get('/api/users', auth, store, superOnly, wrap(async (req, res) => {
   const { rows } = await pool.query(
@@ -308,6 +448,7 @@ app.get('/api/users', auth, store, superOnly, wrap(async (req, res) => {
   );
   res.json(rows);
 }));
+
 app.post('/api/users', auth, store, superOnly, wrap(async (req, res) => {
   const { full_name, email, password, role_name } = req.body || {};
   if (!full_name || !email || !password || password.length < 8 || !role_name)
@@ -384,6 +525,7 @@ app.get('/api/stores', auth, platformOnly, wrap(async (req, res) => {
   );
   res.json(rows);
 }));
+
 app.post('/api/stores', auth, platformOnly, async (req, res) => {
   const { store_name, city, admin_name, admin_email, admin_password, copy_from } = req.body || {};
   if (!store_name || !admin_name || !admin_email || !admin_password || admin_password.length < 8)
@@ -471,6 +613,7 @@ app.get('/api/products', auth, store, allow('super_admin', 'store_manager', 'inv
   );
   res.json(rows);
 }));
+
 app.get('/api/store-settings', auth, store, wrap(async (req, res) => {
   const { rows } = await pool.query('SELECT store_name, city, tax_rate FROM stores WHERE store_id = $1', [req.storeId]);
   res.json(rows[0]);
@@ -519,6 +662,7 @@ app.post('/api/products', auth, store, allow('super_admin', 'inventory'), wrap(a
     c.release();
   }
 }));
+
 app.patch('/api/products/:id', auth, store, allow('super_admin', 'inventory'), wrap(async (req, res) => {
   const id = parseInt(req.params.id, 10);
   const { unit_price, is_active, barcode } = req.body || {};
@@ -638,6 +782,7 @@ app.post('/api/import/products', auth, store, allow('super_admin', 'inventory'),
     c.release();
   }
 }));
+
 app.post('/api/import/customers', auth, store, allow('super_admin', 'store_manager'), wrap(async (req, res) => {
   const rows = importRows(req, res); if (!rows) return;
   const errs = [], names = [], ages = [], genders = [];
@@ -756,6 +901,7 @@ app.get('/api/sales', auth, store, allow('super_admin', 'store_manager', 'logist
   );
   res.json(rows);
 }));
+
 // one sale with every line and the price breakdown (for the receipt)
 app.get('/api/sales/:id', auth, store, allow('super_admin', 'store_manager', 'logistics'), wrap(async (req, res) => {
   const id = parseInt(req.params.id, 10);
@@ -807,6 +953,7 @@ app.post('/api/sales', auth, store, allow('super_admin', 'store_manager'), async
     dbMsg(e, res);
   }
 });
+
 // change a sale's status: every line changes together (rules: pending -> delivered/cancelled, delivered -> returned)
 app.patch('/api/sales/:id/status', auth, store, allow('super_admin', 'store_manager', 'logistics'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
@@ -911,6 +1058,7 @@ app.get('/api/purchase-orders', auth, store, allow('super_admin', 'inventory', '
   );
   res.json(rows);
 }));
+
 app.get('/api/purchase-orders/:id', auth, store, allow('super_admin', 'inventory', 'store_manager'), wrap(async (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad purchase order' });
@@ -992,6 +1140,7 @@ app.post('/api/purchase-orders/:id/receive', auth, store, allow(...BUY), async (
     dbMsg(e, res);
   }
 });
+
 app.post('/api/purchase-orders/:id/cancel', auth, store, allow(...BUY), wrap(async (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad purchase order' });
@@ -1004,3 +1153,5 @@ app.post('/api/purchase-orders/:id/cancel', auth, store, allow(...BUY), wrap(asy
 }));
 
 module.exports = app;
+
+                                           
