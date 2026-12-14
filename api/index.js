@@ -1275,8 +1275,10 @@ app.post('/api/purchase-orders/:id/cancel', auth, store, allow(...BUY), wrap(asy
 const hits = new Map();
 function limited(req, max) {
   const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
-  const now = Date.now(), win = (hits.get(ip) || []).filter((t) => now - t < 60000);
-  win.push(now); hits.set(ip, win);
+  const key = req.path + ':' + ip;
+  if (hits.size > 5000) hits.clear();
+  const now = Date.now(), win = (hits.get(key) || []).filter((t) => now - t < 60000);
+  win.push(now); hits.set(key, win);
   return win.length > max;
 }
 // every public query runs read-only, as a role that can only SELECT from the lab views, with a time limit
@@ -1299,7 +1301,7 @@ app.get('/api/public/status', wrap(async (req, res) => {
   if (limited(req, 60)) return tooMany(res);
   const r = await pool.query(
     `SELECT version() AS version, now() AS server_time,
-       (SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name NOT IN ('playing_with_neon','lab_shelf')) AS tables,
+       (SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'playing_with_neon' AND left(table_name, 4) <> 'lab_') AS tables,
        (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM products) AS products,
        (SELECT count(*) FROM customers) AS customers, (SELECT count(*) FROM stores) AS stores`
   );
@@ -1312,15 +1314,15 @@ app.get('/api/public/schema', wrap(async (req, res) => {
     `SELECT c.relname AS t, a.attname AS c, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull AS nn
      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = 'public' AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
-       AND c.relname NOT IN ('playing_with_neon','lab_shelf') ORDER BY c.relname, a.attnum`
+       AND c.relname <> 'playing_with_neon' AND left(c.relname, 4) <> 'lab_' ORDER BY c.relname, a.attnum`
   );
   const cons = await pool.query(
     `SELECT con.conrelid::regclass::text AS t, con.contype AS k, pg_get_constraintdef(con.oid) AS def, con.confrelid::regclass::text AS ref
      FROM pg_constraint con JOIN pg_namespace n ON n.oid = con.connamespace
-     WHERE n.nspname = 'public' AND con.contype IN ('p','f','u','c') AND con.conrelid::regclass::text NOT IN ('playing_with_neon','lab_shelf')
+     WHERE n.nspname = 'public' AND con.contype IN ('p','f','u','c') AND con.conrelid::regclass::text <> 'playing_with_neon' AND left(con.conrelid::regclass::text, 4) <> 'lab_'
      ORDER BY 1, 2`
   );
-  const trg = await pool.query(`SELECT tgname AS name, tgrelid::regclass::text AS t FROM pg_trigger WHERE NOT tgisinternal AND tgrelid::regclass::text NOT IN ('lab_shelf') ORDER BY 1`);
+  const trg = await pool.query(`SELECT tgname AS name, tgrelid::regclass::text AS t FROM pg_trigger WHERE NOT tgisinternal AND left(tgrelid::regclass::text, 4) <> 'lab_' ORDER BY 1`);
   const fns = await pool.query(`SELECT p.proname AS name FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND p.proname LIKE 'fn\\_%' ORDER BY 1`);
   const views = await pool.query(`SELECT viewname AS name FROM pg_views WHERE schemaname = 'public' ORDER BY 1`);
   res.json({ cols: cols.rows, cons: cons.rows, triggers: trg.rows, functions: fns.rows, views: views.rows });
@@ -1404,5 +1406,79 @@ app.post('/api/public/tx-demo', wrap(async (req, res) => {
   }
 }));
 
-module.exports = app;
+// ---------- lab extras: CRUD sandbox, performance lab, shop simulator, demo requests ----------
+const SID_OK = /^[a-z0-9]{8,24}$/;
+const sq = (v) => String(v).replace(/'/g, "''");
+app.post('/api/public/sandbox', wrap(async (req, res) => {
+  if (limited(req, 40)) return tooMany(res);
+  const b = req.body || {};
+  const sid = String(b.sid || '');
+  if (!SID_OK.test(sid)) return res.status(400).json({ error: 'Bad session' });
+  const act = String(b.action || 'list');
+  let sql = '';
+  try {
+    if (act === 'create') {
+      const name = cleanText(b.name).slice(0, 40), price = Number(b.price), qty = Number(b.qty);
+      if (!name || !Number.isFinite(price) || !Number.isInteger(qty)) return res.status(400).json({ error: 'Enter a name, a price and a whole-number quantity.' });
+      const n = await pool.query('SELECT count(*) AS n FROM lab_items WHERE sid = $1', [sid]);
+      if (Number(n.rows[0].n) >= 20) return res.status(400).json({ error: 'The sandbox holds up to 20 rows. Delete one first.' });
+      await pool.query("DELETE FROM lab_items WHERE created_at < now() - interval '3 hours'");
+      await pool.query('INSERT INTO lab_items (sid, name, price, qty) VALUES ($1,$2,$3,$4)', [sid, name, price, qty]);
+      sql = `INSERT INTO items (name, price, qty) VALUES ('${sq(name)}', ${price}, ${qty});`;
+    } else if (act === 'update') {
+      const id = Number(b.id), price = Number(b.price), qty = Number(b.qty);
+      if (!Number.isInteger(id) || !Number.isFinite(price) || !Number.isInteger(qty)) return res.status(400).json({ error: 'Enter a valid price and quantity.' });
+      await pool.query('UPDATE lab_items SET price = $1, qty = $2 WHERE id = $3 AND sid = $4', [price, qty, id, sid]);
+      sql = `UPDATE items SET price = ${price}, qty = ${qty} WHERE id = ${id};`;
+    } else if (act === 'delete') {
+      const id = Number(b.id);
+      if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad row' });
+      await pool.query('DELETE FROM lab_items WHERE id = $1 AND sid = $2', [id, sid]);
+      sql = `DELETE FROM items WHERE id = ${id};`;
+    }
+  } catch (e) {
+    return res.status(400).json({ error: String(e.message).replace(/lab_items/g, 'items').slice(0, 200) });
+  }
+  const rows = (await pool.query('SELECT id, name, price, qty FROM lab_items WHERE sid = $1 ORDER BY id', [sid])).rows;
+  res.json({ rows, sql });
+}));
 
+app.get('/api/public/perf', wrap(async (req, res) => {
+  if (limited(req, 10)) return tooMany(res);
+  const out = {};
+  for (const [k, t] of [['plain', 'lab_big_plain'], ['indexed', 'lab_big_idx']]) {
+    const r = await pool.query(`EXPLAIN (ANALYZE, COSTS OFF) SELECT count(*), sum(amount) FROM ${t} WHERE customer_no = 123`);
+    const lines = r.rows.map((x) => x['QUERY PLAN']);
+    const m = lines.join('\n').match(/Execution Time: ([\d.]+) ms/);
+    out[k] = { plan: lines, ms: m ? Number(m[1]) : null };
+  }
+  res.json(out);
+}));
+
+app.post('/api/public/sim', wrap(async (req, res) => {
+  if (limited(req, 30)) return tooMany(res);
+  const b = req.body || {};
+  const sid = String(b.sid || '');
+  if (!SID_OK.test(sid)) return res.status(400).json({ error: 'Bad session' });
+  const act = String(b.action || 'state');
+  if (act === 'reset') {
+    await pool.query('DELETE FROM lab_sim_sales WHERE sid = $1', [sid]);
+    await pool.query('DELETE FROM lab_sim_stock WHERE sid = $1', [sid]);
+  }
+  const n = act === 'run' ? Math.min(Math.max(parseInt(b.n, 10) || 15, 1), 30) : 0;
+  const r = await pool.query('SELECT lab_sim_run($1, $2) AS r', [sid, n]);
+  res.json(r.rows[0].r);
+}));
+
+app.post('/api/public/lead', wrap(async (req, res) => {
+  if (limited(req, 3)) return tooMany(res);
+  const b = req.body || {};
+  if (b.website) return res.json({ ok: true }); // hidden field: only robots fill it in
+  const name = cleanText(b.name).slice(0, 80), shop = cleanText(b.shop).slice(0, 80);
+  const contact = cleanText(b.contact).slice(0, 80), message = cleanText(b.message).slice(0, 500);
+  if (name.length < 2 || contact.length < 5) return res.status(400).json({ error: 'Please enter your name and a phone number or email.' });
+  await pool.query('INSERT INTO lab_leads (name, shop, contact, message) VALUES ($1,$2,$3,$4)', [name, shop || null, contact, message || null]);
+  res.status(201).json({ ok: true });
+}));
+
+module.exports = app;
